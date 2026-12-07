@@ -192,3 +192,137 @@ func gzipFile(t *testing.T, source, dest string) {
 		t.Fatalf("closing gzip writer: %v", err)
 	}
 }
+
+func requireFileContent(t *testing.T, p, expected string) {
+	t.Helper()
+	content, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("reading '%s': %v", p, err)
+	}
+	if string(content) != expected {
+		t.Fatalf("expected '%s' to contain '%s', got '%s'", p, expected, content)
+	}
+}
+
+// With AllowLinksOutsideDestination, a link may point outside the destination, but nothing may be written through it.
+func TestTar_Unarchive_AllowLinksOutsideDestinationBlocksWritesThroughLinks(t *testing.T) {
+	tmp, destination, outsideFile := newLinksTestDirs(t)
+	outsideDir := filepath.Join(tmp, "outside_dir")
+	if err := os.Mkdir(outsideDir, 0755); err != nil {
+		t.Fatalf("creating outside dir: %v", err)
+	}
+	archivePath := filepath.Join(tmp, "write_through.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "dir_link", typeflag: tar.TypeSymlink, linkname: outsideDir},
+		{name: "dir_link/.bashrc", typeflag: tar.TypeReg, body: []byte("evil")},
+		{name: "dir_link/sub/", typeflag: tar.TypeDir},
+		{name: "file_link", typeflag: tar.TypeSymlink, linkname: outsideFile},
+		{name: "file_link", typeflag: tar.TypeReg, body: []byte("evil")},
+		{name: "hard_link", typeflag: tar.TypeLink, linkname: "../outside.txt"},
+		{name: "hard_link", typeflag: tar.TypeReg, body: []byte("evil")},
+	})
+
+	tarArchiver := archiver.NewTar()
+	tarArchiver.AllowLinksOutsideDestination = true
+	tarArchiver.OverwriteExisting = true
+	if err := tarArchiver.Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+
+	requireSymlink(t, filepath.Join(destination, "dir_link"), outsideDir)
+	requireNotExist(t, filepath.Join(outsideDir, ".bashrc"))
+	requireNotExist(t, filepath.Join(outsideDir, "sub"))
+	// A later entry with the same name replaces the link instead of writing through it.
+	requireFileContent(t, outsideFile, "outside")
+	requireFileContent(t, filepath.Join(destination, "file_link"), "evil")
+	requireFileContent(t, filepath.Join(destination, "hard_link"), "evil")
+}
+
+// Links that point inside the destination look safe by name alone. 'a' -> '.' then 'a/x' -> '..' makes 'x'
+// point at the destination's parent, so neither the link nor a write through it is allowed by default.
+func TestTar_Unarchive_ChainedLinksBlockedByDefault(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "chained.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "a", typeflag: tar.TypeSymlink, linkname: "."},
+		{name: "a/x", typeflag: tar.TypeSymlink, linkname: ".."},
+		{name: "a/x/evil.txt", typeflag: tar.TypeReg, body: []byte("evil")},
+	})
+
+	if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+
+	requireSymlink(t, filepath.Join(destination, "a"), ".")
+	// The 'x' link is rejected, so 'a/x/evil.txt' is written to a real 'x' directory inside the destination.
+	if fi, err := os.Lstat(filepath.Join(destination, "x")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected 'x' to be a real directory, got err=%v", err)
+	}
+	requireFileContent(t, filepath.Join(destination, "x", "evil.txt"), "evil")
+	requireNotExist(t, filepath.Join(tmp, "evil.txt"))
+}
+
+// Links inside the destination keep working, including writing through them.
+func TestTar_Unarchive_WritesThroughLinksInsideDestination(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "inside.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "real/keep.txt", typeflag: tar.TypeReg, body: []byte("keep")},
+		{name: "link", typeflag: tar.TypeSymlink, linkname: "real"},
+		{name: "link/file.txt", typeflag: tar.TypeReg, body: []byte("ok")},
+	})
+
+	if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+
+	requireFileContent(t, filepath.Join(destination, "real", "file.txt"), "ok")
+}
+
+func TestZip_Unarchive_AllowLinksOutsideDestinationBlocksWritesThroughLinks(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	outsideDir := filepath.Join(tmp, "outside_dir")
+	if err := os.Mkdir(outsideDir, 0755); err != nil {
+		t.Fatalf("creating outside dir: %v", err)
+	}
+	archivePath := filepath.Join(tmp, "write_through.zip")
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("creating zip file: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	linkHeader := &zip.FileHeader{Name: "dir_link", Method: zip.Store}
+	linkHeader.SetMode(os.ModeSymlink | 0777)
+	w, err := zw.CreateHeader(linkHeader)
+	if err == nil {
+		_, err = w.Write([]byte(outsideDir))
+	}
+	if err == nil {
+		w, err = zw.Create("dir_link/.bashrc")
+	}
+	if err == nil {
+		_, err = w.Write([]byte("evil"))
+	}
+	if err == nil {
+		_, err = zw.Create("dir_link/sub/")
+	}
+	if err != nil {
+		t.Fatalf("writing zip: %v", err)
+	}
+	if err = zw.Close(); err != nil {
+		t.Fatalf("closing zip writer: %v", err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatalf("closing zip file: %v", err)
+	}
+
+	zipArchiver := archiver.NewZip()
+	zipArchiver.AllowLinksOutsideDestination = true
+	if err = zipArchiver.Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+
+	requireSymlink(t, filepath.Join(destination, "dir_link"), outsideDir)
+	requireNotExist(t, filepath.Join(outsideDir, ".bashrc"))
+	requireNotExist(t, filepath.Join(outsideDir, "sub"))
+}

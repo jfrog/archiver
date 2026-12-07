@@ -278,6 +278,10 @@ func (z *Zip) extractNext(to string, dirModeKeeper map[string]os.FileMode) error
 	to = filepath.Join(to, header.Name)
 	// if a directory, no content; simply make the directory and return
 	if f.IsDir() {
+		// Check the directory itself too: its mode is restored at the end with os.Chmod, which follows links.
+		if err := checkNoLinkInPathEscapes(root, to); err != nil {
+			return err
+		}
 		addDirAndModeToKeeper(dirModeKeeper, to, f)
 		return mkdir(to, 0755)
 	}
@@ -286,6 +290,10 @@ func (z *Zip) extractNext(to string, dirModeKeeper map[string]os.FileMode) error
 }
 
 func (z *Zip) extractFile(f File, to string, header *zip.FileHeader, root string) error {
+	if err := checkNoLinkInPathEscapes(root, filepath.Dir(to)); err != nil {
+		return err
+	}
+
 	// do not overwrite existing files, if configured
 	if !z.OverwriteExisting && fileExists(to) {
 		return fmt.Errorf("file already exists: %s", to)

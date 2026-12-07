@@ -312,6 +312,14 @@ func writeNewFile(fpath string, in io.Reader, fm os.FileMode) error {
 		return fmt.Errorf("%s: making directory for file: %v", fpath, err)
 	}
 
+	// Replace an existing symlink or hard link instead of writing through it,
+	// which could change a file outside of the extraction destination.
+	if fi, err := os.Lstat(fpath); err == nil && !fi.IsDir() {
+		if err = os.Remove(fpath); err != nil {
+			return fmt.Errorf("%s: failed to unlink: %v", fpath, err)
+		}
+	}
+
 	out, err := os.Create(fpath)
 	if err != nil {
 		return fmt.Errorf("%s: creating new file: %v", fpath, err)
@@ -343,8 +351,60 @@ func checkLinkTarget(root, resolvedTarget, name string) error {
 	if err != nil {
 		return fmt.Errorf("%s: getting absolute path of link target: %v", resolvedTarget, err)
 	}
-	if !within(rootAbs, targetAbs) {
-		return &IllegalPathError{AbsolutePath: targetAbs, Filename: name}
+	if within(rootAbs, targetAbs) {
+		return nil
+	}
+	// The target may be built from a real (symlink-free) path while root is not, e.g. /tmp on macOS.
+	if rootReal, err := filepath.EvalSymlinks(rootAbs); err == nil && within(rootReal, targetAbs) {
+		return nil
+	}
+	return &IllegalPathError{AbsolutePath: targetAbs, Filename: name}
+}
+
+// checkNoLinkInPathEscapes ensures that p, a path under root, does not leave
+// root through a link that already exists in the destination: each existing
+// component of p under root must resolve, following symlinks, to a path inside
+// root. Without this, an archive could create 'link' pointing outside root and
+// then write 'link/file' through it, since the entry name alone looks fine.
+// It is checked even when AllowLinksOutsideDestination is set: links may point
+// outside, but nothing is written through them.
+func checkNoLinkInPathEscapes(root, p string) error {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("%s: getting absolute path of root: %v", root, err)
+	}
+	pAbs, err := filepath.Abs(p)
+	if err != nil {
+		return fmt.Errorf("%s: getting absolute path: %v", p, err)
+	}
+	rel, err := filepath.Rel(rootAbs, pAbs)
+	if err != nil || rel == "." || !within(rootAbs, pAbs) {
+		// Paths outside root are rejected by the entry path and link target checks.
+		return nil
+	}
+	// The root itself may be a symlink (e.g. /tmp on macOS), so compare real paths.
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		rootReal = rootAbs
+	}
+	current := rootAbs
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		fi, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			// The rest of the path does not exist yet and will be created as real directories.
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%s: checking path: %v", current, err)
+		}
+		if !isSymlink(fi) {
+			continue
+		}
+		realPath, err := filepath.EvalSymlinks(current)
+		if err != nil || !within(rootReal, realPath) {
+			return &IllegalPathError{AbsolutePath: realPath, Filename: p}
+		}
 	}
 	return nil
 }
@@ -358,7 +418,14 @@ func writeNewSymbolicLink(fpath string, target string, root string, allowOutside
 	if !allowOutsideRoot {
 		resolvedTarget := target
 		if !filepath.IsAbs(resolvedTarget) {
-			resolvedTarget = filepath.Join(filepath.Dir(fpath), resolvedTarget)
+			// A relative target is resolved from the link's real directory: a parent
+			// directory may itself be a link (for example 'a' -> '.'), so 'a/x' -> '..'
+			// points at root's parent although 'a/..' looks like root.
+			linkDir := filepath.Dir(fpath)
+			if realDir, err := filepath.EvalSymlinks(linkDir); err == nil {
+				linkDir = realDir
+			}
+			resolvedTarget = filepath.Join(linkDir, resolvedTarget)
 		}
 		if err := checkLinkTarget(root, resolvedTarget, target); err != nil {
 			return err
@@ -392,6 +459,10 @@ func writeNewSymbolicLink(fpath string, target string, root string, allowOutside
 func writeNewHardLink(fpath string, target string, root string, allowOutsideRoot bool) error {
 	if !allowOutsideRoot {
 		if err := checkLinkTarget(root, target, target); err != nil {
+			return err
+		}
+		// os.Link follows symlinks in the target path, so the real target must be inside root too.
+		if err := checkNoLinkInPathEscapes(root, target); err != nil {
 			return err
 		}
 	}

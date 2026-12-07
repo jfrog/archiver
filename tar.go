@@ -258,12 +258,24 @@ func (t *Tar) untarNext(destination string, dirModeKeeper map[string]os.FileMode
 
 	root := destination
 	destination = filepath.Join(destination, header.Name)
+	if err := t.untarFile(f, destination, header, root); err != nil {
+		return err
+	}
+	// Only after the entry was checked and extracted, so its mode is never restored through a link.
 	addDirAndModeToKeeper(dirModeKeeper, destination, f)
-
-	return t.untarFile(f, destination, header, root)
+	return nil
 }
 
 func (t *Tar) untarFile(f File, destination string, hdr *tar.Header, root string) error {
+	// For a directory, check the directory itself too: its mode is restored at the end with os.Chmod, which follows links.
+	checkPath := filepath.Dir(destination)
+	if hdr.Typeflag == tar.TypeDir {
+		checkPath = destination
+	}
+	if err := checkNoLinkInPathEscapes(root, checkPath); err != nil {
+		return err
+	}
+
 	// do not overwrite existing files, if configured
 	if !f.IsDir() && !t.OverwriteExisting && fileExists(destination) {
 		return fmt.Errorf("file already exists: %s", destination)

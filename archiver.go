@@ -45,6 +45,7 @@
 package archiver
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -289,9 +290,18 @@ func mkdir(dirPath string, dirMode os.FileMode) error {
 	return nil
 }
 
-// Restore the original directories mode after the Unarchive operation
-func restoreDirMode(dirModeKeeper map[string]os.FileMode) error {
+// Restore the original directories mode after the Unarchive operation.
+// os.Chmod follows links, so a directory that a later entry replaced with a
+// link, or that is now reached through a link leaving root, is skipped.
+func restoreDirMode(root string, dirModeKeeper map[string]os.FileMode) error {
 	for dirname, mode := range dirModeKeeper {
+		fi, err := os.Lstat(dirname)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if checkNoLinkInPathEscapes(root, dirname) != nil {
+			continue
+		}
 		if err := os.Chmod(dirname, mode); err != nil {
 			return err
 		}
@@ -300,7 +310,8 @@ func restoreDirMode(dirModeKeeper map[string]os.FileMode) error {
 }
 
 func addDirAndModeToKeeper(dirModeKeeper map[string]os.FileMode, destination string, f File) {
-	if f.IsDir() {
+	// A symlink header may also have the directory bit set. It is not a directory.
+	if f.IsDir() && f.Mode()&os.ModeSymlink == 0 {
 		// Keep the Octal representation
 		dirModeKeeper[destination] = f.Mode().Perm()
 	}
@@ -416,16 +427,13 @@ func checkNoLinkInPathEscapes(root, p string) error {
 // allowOutsideRoot is true.
 func writeNewSymbolicLink(fpath string, target string, root string, allowOutsideRoot bool) error {
 	if !allowOutsideRoot {
-		resolvedTarget := target
-		if !filepath.IsAbs(resolvedTarget) {
-			// A relative target is resolved from the link's real directory: a parent
-			// directory may itself be a link (for example 'a' -> '.'), so 'a/x' -> '..'
-			// points at root's parent although 'a/..' looks like root.
-			linkDir := filepath.Dir(fpath)
-			if realDir, err := filepath.EvalSymlinks(linkDir); err == nil {
-				linkDir = realDir
-			}
-			resolvedTarget = filepath.Join(linkDir, resolvedTarget)
+		// The target is resolved the way the OS will follow it, through the links
+		// that already exist: for example with 'a' -> '.', 'a/x' -> '..' points at
+		// root's parent, and with 'x' -> '.', 'e' -> 'x/..' too, although both look
+		// like root by name.
+		resolvedTarget, err := resolveLinkTarget(filepath.Dir(fpath), target)
+		if err != nil {
+			return &IllegalPathError{AbsolutePath: target, Filename: fpath}
 		}
 		if err := checkLinkTarget(root, resolvedTarget, target); err != nil {
 			return err
@@ -450,6 +458,95 @@ func writeNewSymbolicLink(fpath string, target string, root string, allowOutside
 		return fmt.Errorf("%s: making symbolic link for: %v", fpath, err)
 	}
 	return nil
+}
+
+// maxLinksToFollow limits the links followed when resolving a link target, like the OS does (ELOOP).
+const maxLinksToFollow = 255
+
+var errParentOfMissingPath = errors.New("'..' after a path that doesn't exist yet")
+
+// resolveLinkTarget returns the path that a symlink in linkDir pointing to
+// target leads to, following the links that already exist on the way, as the
+// OS does. The directories of linkDir that don't exist yet are created as real
+// directories with the link. In target, '..' after a path that doesn't exist
+// yet is rejected: a later entry could create that path as a link, and change
+// where '..' leads.
+func resolveLinkTarget(linkDir, target string) (string, error) {
+	linkDirAbs, err := filepath.Abs(linkDir)
+	if err != nil {
+		return "", err
+	}
+	resolvedDir, err := followLinks(volumeRoot(linkDirAbs), splitPath(linkDirAbs), false)
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(target) {
+		return followLinks(volumeRoot(target), splitPath(target), true)
+	}
+	return followLinks(resolvedDir, splitPath(target), true)
+}
+
+// followLinks walks parts from start, following the links that exist. The
+// path is not cleaned first: 'link/..' is the parent of the link's target, not
+// start. When strict is true, '..' after a part that doesn't exist is an error.
+func followLinks(start string, parts []string, strict bool) (string, error) {
+	current := start
+	missing := false
+	followed := 0
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if missing && strict {
+				return "", errParentOfMissingPath
+			}
+			current = filepath.Dir(current)
+			continue
+		}
+		next := filepath.Join(current, part)
+		if missing {
+			current = next
+			continue
+		}
+		fi, err := os.Lstat(next)
+		if os.IsNotExist(err) {
+			missing = true
+			current = next
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !isSymlink(fi) {
+			current = next
+			continue
+		}
+		if followed++; followed > maxLinksToFollow {
+			return "", fmt.Errorf("%s: too many links", next)
+		}
+		dest, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(dest) {
+			current = volumeRoot(dest)
+		}
+		// A relative link target is resolved from the link's directory, current.
+		parts = append(splitPath(dest), parts...)
+	}
+	return current, nil
+}
+
+func volumeRoot(p string) string {
+	return filepath.VolumeName(p) + string(filepath.Separator)
+}
+
+func splitPath(p string) []string {
+	p = filepath.ToSlash(p[len(filepath.VolumeName(p)):])
+	return strings.Split(p, "/")
 }
 
 // writeNewHardLink creates a hardlink at fpath pointing to target. root is

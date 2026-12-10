@@ -118,7 +118,7 @@ func (r *Rar) Unarchive(source, destination string) error {
 		}
 	}
 
-	return restoreDirMode(dirModeKeeper)
+	return restoreDirMode(destination, dirModeKeeper)
 }
 
 // addTopLevelFolder scans the files contained inside

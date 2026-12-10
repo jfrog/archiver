@@ -243,7 +243,7 @@ func (z *Zip) Unarchive(source, destination string) error {
 		}
 	}
 
-	return restoreDirMode(dirModeKeeper)
+	return restoreDirMode(destination, dirModeKeeper)
 }
 
 func (z *Zip) extractNext(to string, dirModeKeeper map[string]os.FileMode) error {

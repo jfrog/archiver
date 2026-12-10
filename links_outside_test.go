@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/jfrog/archiver/v3"
@@ -325,4 +326,154 @@ func TestZip_Unarchive_AllowLinksOutsideDestinationBlocksWritesThroughLinks(t *t
 	requireSymlink(t, filepath.Join(destination, "dir_link"), outsideDir)
 	requireNotExist(t, filepath.Join(outsideDir, ".bashrc"))
 	requireNotExist(t, filepath.Join(outsideDir, "sub"))
+}
+
+func skipOnWindows(t *testing.T, reason string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping on Windows: " + reason)
+	}
+}
+
+func requirePerm(t *testing.T, p string, expected os.FileMode) {
+	t.Helper()
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat '%s': %v", p, err)
+	}
+	if fi.Mode().Perm() != expected {
+		t.Fatalf("expected '%s' to have mode %o, got %o", p, expected, fi.Mode().Perm())
+	}
+}
+
+func requireNotSymlink(t *testing.T, p string) {
+	t.Helper()
+	if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		target, _ := os.Readlink(p)
+		t.Fatalf("expected '%s' not to be a symlink, it points to '%s'", p, target)
+	}
+}
+
+// A directory entry whose path is later replaced by a link must not get its mode restored through that link.
+func TestTar_Unarchive_AllowLinksOutsideDestinationNoChmodThroughLinks(t *testing.T) {
+	skipOnWindows(t, "directory modes are not Unix permissions")
+	tmp, destination, _ := newLinksTestDirs(t)
+	outsideDir := filepath.Join(tmp, "outside_dir")
+	if err := os.Mkdir(outsideDir, 0755); err != nil {
+		t.Fatalf("creating outside dir: %v", err)
+	}
+	archivePath := filepath.Join(tmp, "chmod.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "d/", typeflag: tar.TypeDir, mode: 0700},
+		{name: "d", typeflag: tar.TypeSymlink, linkname: outsideDir},
+		// A symlink whose mode has the directory bit set.
+		{name: "s", typeflag: tar.TypeSymlink, linkname: outsideDir, mode: 040700},
+	})
+
+	tarArchiver := archiver.NewTar()
+	tarArchiver.AllowLinksOutsideDestination = true
+	tarArchiver.OverwriteExisting = true
+	if err := tarArchiver.Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+
+	requireSymlink(t, filepath.Join(destination, "d"), outsideDir)
+	requireSymlink(t, filepath.Join(destination, "s"), outsideDir)
+	requirePerm(t, outsideDir, 0755)
+}
+
+// Chained links whose target only leaves the destination once the earlier links are followed are blocked by default.
+func TestTar_Unarchive_ChainedLinkTargetsBlockedByDefault(t *testing.T) {
+	testCases := []struct {
+		name    string
+		entries []tarEntry
+		link    string
+	}{
+		{
+			// 'a/newdir' doesn't exist yet: it is created in the real directory of 'a', the destination itself.
+			name: "link under a new directory in a linked directory",
+			entries: []tarEntry{
+				{name: "a", typeflag: tar.TypeSymlink, linkname: "."},
+				{name: "a/newdir/x", typeflag: tar.TypeSymlink, linkname: "../.."},
+			},
+			link: "newdir/x",
+		},
+		{
+			// 'x/..' looks like the destination, but 'x' is the destination, so 'x/..' is its parent.
+			name: "parent of a linked directory in the target",
+			entries: []tarEntry{
+				{name: "x", typeflag: tar.TypeSymlink, linkname: "."},
+				{name: "e", typeflag: tar.TypeSymlink, linkname: "x/.."},
+			},
+			link: "e",
+		},
+		{
+			// 'y' doesn't exist when 'e' is created, so 'y/..' can't be checked: a later entry could make 'y' a link.
+			name: "parent of a missing directory in the target",
+			entries: []tarEntry{
+				{name: "e", typeflag: tar.TypeSymlink, linkname: "y/.."},
+				{name: "y", typeflag: tar.TypeSymlink, linkname: "."},
+			},
+			link: "e",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tmp, destination, _ := newLinksTestDirs(t)
+			archivePath := filepath.Join(tmp, "chained.tar")
+			writeTarFile(t, archivePath, testCase.entries)
+
+			if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+				t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+			}
+			requireNotExist(t, filepath.Join(destination, testCase.link))
+		})
+	}
+}
+
+// A directory entry extracted before a chained link replaces it must not get its mode restored through that link.
+func TestTar_Unarchive_NoChmodThroughChainedLinks(t *testing.T) {
+	skipOnWindows(t, "directory modes are not Unix permissions")
+	tmp, destination, _ := newLinksTestDirs(t)
+	if err := os.Chmod(tmp, 0755); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	archivePath := filepath.Join(tmp, "chained_chmod.tar")
+	// 'e' is a directory first, then a link that resolves to the destination's parent through 'x'.
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "e/", typeflag: tar.TypeDir, mode: 0700},
+		{name: "x", typeflag: tar.TypeSymlink, linkname: "."},
+		{name: "e", typeflag: tar.TypeSymlink, linkname: "x/.."},
+	})
+
+	tarArchiver := archiver.NewTar()
+	tarArchiver.OverwriteExisting = true
+	if err := tarArchiver.Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+
+	requireNotSymlink(t, filepath.Join(destination, "e"))
+	requirePerm(t, tmp, 0755)
+}
+
+// Relative links in new directories, and links through existing links that stay inside, keep working by default.
+func TestTar_Unarchive_RelativeLinksInsideDestination(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "relative.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "a/b/up", typeflag: tar.TypeSymlink, linkname: "../../top.txt"},
+		{name: "top.txt", typeflag: tar.TypeReg, body: []byte("top")},
+		{name: "real/", typeflag: tar.TypeDir, mode: 0755},
+		{name: "link", typeflag: tar.TypeSymlink, linkname: "real"},
+		{name: "via", typeflag: tar.TypeSymlink, linkname: "link/../top.txt"},
+	})
+
+	if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+
+	requireSymlink(t, filepath.Join(destination, "a", "b", "up"), "../../top.txt")
+	requireFileContent(t, filepath.Join(destination, "a", "b", "up"), "top")
+	requireSymlink(t, filepath.Join(destination, "via"), "link/../top.txt")
+	requireFileContent(t, filepath.Join(destination, "via"), "top")
 }

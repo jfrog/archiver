@@ -460,8 +460,9 @@ func writeNewSymbolicLink(fpath string, target string, root string, allowOutside
 	return nil
 }
 
-// maxLinksToFollow limits the links followed when resolving a link target, like the OS does (ELOOP).
-const maxLinksToFollow = 255
+// maxLinksToFollow limits the links followed when resolving a link target, as the OS does (ELOOP): a link
+// loop in the archive would otherwise never end. 40 is the Linux limit (MAXSYMLINKS).
+const maxLinksToFollow = 40
 
 var errParentOfMissingPath = errors.New("'..' after a path that doesn't exist yet")
 

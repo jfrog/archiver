@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -476,4 +477,58 @@ func TestTar_Unarchive_RelativeLinksInsideDestination(t *testing.T) {
 	requireFileContent(t, filepath.Join(destination, "a", "b", "up"), "top")
 	requireSymlink(t, filepath.Join(destination, "via"), "link/../top.txt")
 	requireFileContent(t, filepath.Join(destination, "via"), "top")
+}
+
+// A link whose target goes through a link loop is not created, and the extraction doesn't hang.
+func TestTar_Unarchive_LinkThroughLoopBlockedByDefault(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "loop.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "a", typeflag: tar.TypeSymlink, linkname: "b"},
+		{name: "b", typeflag: tar.TypeSymlink, linkname: "a"},
+		{name: "c", typeflag: tar.TypeSymlink, linkname: "a/x"},
+	})
+
+	if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+	requireNotExist(t, filepath.Join(destination, "c"))
+}
+
+// A link whose target goes through a chain of links is created up to 40 links, the Linux limit.
+func TestTar_Unarchive_LinkChainLimit(t *testing.T) {
+	testCases := []struct {
+		chain   int
+		created bool
+	}{
+		{chain: 40, created: true},
+		{chain: 41, created: false},
+	}
+	for _, testCase := range testCases {
+		t.Run(fmt.Sprintf("%d links", testCase.chain), func(t *testing.T) {
+			tmp, destination, _ := newLinksTestDirs(t)
+			archivePath := filepath.Join(tmp, "chain.tar")
+			// l1 -> d, l2 -> l1, ..., lN -> l(N-1), and c -> lN/f follows N links.
+			entries := []tarEntry{
+				{name: "d", typeflag: tar.TypeDir, mode: 0755},
+				{name: "d/f", typeflag: tar.TypeReg, body: []byte("f")},
+				{name: "l1", typeflag: tar.TypeSymlink, linkname: "d"},
+			}
+			for i := 2; i <= testCase.chain; i++ {
+				entries = append(entries, tarEntry{name: fmt.Sprintf("l%d", i), typeflag: tar.TypeSymlink, linkname: fmt.Sprintf("l%d", i-1)})
+			}
+			entries = append(entries, tarEntry{name: "c", typeflag: tar.TypeSymlink, linkname: fmt.Sprintf("l%d/f", testCase.chain)})
+			writeTarFile(t, archivePath, entries)
+
+			if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+				t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+			}
+			if testCase.created {
+				// Only the link is checked: macOS follows at most 32 links when opening it.
+				requireSymlink(t, filepath.Join(destination, "c"), fmt.Sprintf("l%d/f", testCase.chain))
+			} else {
+				requireNotExist(t, filepath.Join(destination, "c"))
+			}
+		})
+	}
 }

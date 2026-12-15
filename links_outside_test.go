@@ -532,3 +532,51 @@ func TestTar_Unarchive_LinkChainLimit(t *testing.T) {
 		})
 	}
 }
+
+// By default, '..' in a link target after a path that doesn't exist yet is rejected, since a later entry could
+// create that path as a link and change where '..' leads. The same target is accepted once the path exists.
+// The entry is skipped and the extraction goes on.
+func TestTar_Unarchive_ParentOfMissingPathInLinkTarget(t *testing.T) {
+	testCases := []struct {
+		name    string
+		entries []tarEntry
+		created bool
+	}{
+		{
+			name: "missing path",
+			entries: []tarEntry{
+				{name: "top.txt", typeflag: tar.TypeReg, body: []byte("top")},
+				{name: "l", typeflag: tar.TypeSymlink, linkname: "x/../top.txt"},
+				{name: "after.txt", typeflag: tar.TypeReg, body: []byte("after")},
+			},
+		},
+		{
+			name: "existing path",
+			entries: []tarEntry{
+				{name: "top.txt", typeflag: tar.TypeReg, body: []byte("top")},
+				{name: "x", typeflag: tar.TypeDir, mode: 0755},
+				{name: "l", typeflag: tar.TypeSymlink, linkname: "x/../top.txt"},
+				{name: "after.txt", typeflag: tar.TypeReg, body: []byte("after")},
+			},
+			created: true,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tmp, destination, _ := newLinksTestDirs(t)
+			archivePath := filepath.Join(tmp, "parent.tar")
+			writeTarFile(t, archivePath, testCase.entries)
+
+			if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+				t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+			}
+			if testCase.created {
+				requireSymlink(t, filepath.Join(destination, "l"), "x/../top.txt")
+				requireFileContent(t, filepath.Join(destination, "l"), "top")
+			} else {
+				requireNotExist(t, filepath.Join(destination, "l"))
+			}
+			requireFileContent(t, filepath.Join(destination, "after.txt"), "after")
+		})
+	}
+}

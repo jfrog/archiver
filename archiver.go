@@ -414,7 +414,7 @@ func checkNoLinkInPathEscapes(root, p string) error {
 		}
 		realPath, err := filepath.EvalSymlinks(current)
 		if err != nil || !within(rootReal, realPath) {
-			return &IllegalPathError{AbsolutePath: realPath, Filename: p}
+			return &IllegalPathError{AbsolutePath: realPath, Filename: p, Err: err}
 		}
 	}
 	return nil
@@ -432,8 +432,12 @@ func writeNewSymbolicLink(fpath string, target string, root string, allowOutside
 		// root's parent, and with 'x' -> '.', 'e' -> 'x/..' too, although both look
 		// like root by name.
 		resolvedTarget, err := resolveLinkTarget(filepath.Dir(fpath), target)
+		if errors.Is(err, errTooManyLinks) || errors.Is(err, errParentOfMissingPath) {
+			// The archive's links make the target unsafe to resolve: skip the entry.
+			return &IllegalPathError{AbsolutePath: target, Filename: fpath, Err: err}
+		}
 		if err != nil {
-			return &IllegalPathError{AbsolutePath: target, Filename: fpath}
+			return fmt.Errorf("%s: resolving link target %s: %w", fpath, target, err)
 		}
 		if err := checkLinkTarget(root, resolvedTarget, target); err != nil {
 			return err
@@ -461,10 +465,14 @@ func writeNewSymbolicLink(fpath string, target string, root string, allowOutside
 }
 
 // maxLinksToFollow limits the links followed when resolving a link target, as the OS does (ELOOP): a link
-// loop in the archive would otherwise never end. 40 is the Linux limit (MAXSYMLINKS).
+// loop in the archive would otherwise never end. 40 is a safe upper bound, not the exact limit of every OS:
+// Linux (MAXSYMLINKS) uses 40, macOS uses 32.
 const maxLinksToFollow = 40
 
-var errParentOfMissingPath = errors.New("'..' after a path that doesn't exist yet")
+var (
+	errTooManyLinks        = errors.New("too many links")
+	errParentOfMissingPath = errors.New("'..' after a path that doesn't exist yet")
+)
 
 // resolveLinkTarget returns the path that a symlink in linkDir pointing to
 // target leads to, following the links that already exist on the way, as the
@@ -526,7 +534,7 @@ func followLinks(start string, parts []string, strict bool) (string, error) {
 			continue
 		}
 		if followed++; followed > maxLinksToFollow {
-			return "", fmt.Errorf("%s: too many links", next)
+			return "", fmt.Errorf("%s: %w", next, errTooManyLinks)
 		}
 		dest, err := os.Readlink(next)
 		if err != nil {

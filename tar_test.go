@@ -13,6 +13,8 @@ type tarEntry struct {
 	typeflag byte
 	linkname string
 	body     []byte
+	// The header mode, 0644 if not set.
+	mode int64
 }
 
 func writeTarFile(t *testing.T, dest string, entries []tarEntry) {
@@ -28,11 +30,15 @@ func writeTarFile(t *testing.T, dest string, entries []tarEntry) {
 	defer tw.Close()
 
 	for _, e := range entries {
+		mode := e.mode
+		if mode == 0 {
+			mode = 0644
+		}
 		hdr := &tar.Header{
 			Name:     e.name,
 			Typeflag: e.typeflag,
 			Linkname: e.linkname,
-			Mode:     0644,
+			Mode:     mode,
 			Size:     int64(len(e.body)),
 		}
 		if err := tw.WriteHeader(hdr); err != nil {

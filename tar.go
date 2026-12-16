@@ -50,6 +50,12 @@ type Tar struct {
 	// the operation will continue on remaining files.
 	ContinueOnError bool
 
+	// If true, symbolic and hard links whose targets resolve outside the
+	// extraction destination are created as is, instead of being rejected.
+	// Use it only for trusted archives. The paths of the archive entries
+	// themselves are still checked.
+	AllowLinksOutsideDestination bool
+
 	tw *tar.Writer
 	tr *tar.Reader
 
@@ -160,8 +166,9 @@ func (t *Tar) Unarchive(source, destination string) error {
 	}
 	defer t.Close()
 	dirModeKeeper := make(map[string]os.FileMode)
+	var links []string
 	for {
-		err := t.untarNext(destination, dirModeKeeper)
+		err := t.untarNext(destination, dirModeKeeper, &links)
 		if err == io.EOF {
 			break
 		}
@@ -174,7 +181,10 @@ func (t *Tar) Unarchive(source, destination string) error {
 		}
 	}
 
-	return restoreDirMode(dirModeKeeper)
+	if err := recheckLinks(destination, links); err != nil {
+		return err
+	}
+	return restoreDirMode(destination, dirModeKeeper)
 }
 
 // addTopLevelFolder scans the files contained inside
@@ -222,7 +232,7 @@ func (t *Tar) addTopLevelFolder(sourceArchive, destination string) (string, erro
 	return destination, nil
 }
 
-func (t *Tar) untarNext(destination string, dirModeKeeper map[string]os.FileMode) error {
+func (t *Tar) untarNext(destination string, dirModeKeeper map[string]os.FileMode, links *[]string) error {
 	f, err := t.Read()
 	if err != nil {
 		return err // don't wrap error; calling loop must break on io.EOF
@@ -248,18 +258,38 @@ func (t *Tar) untarNext(destination string, dirModeKeeper map[string]os.FileMode
 			slash := strings.Index(header.Name, "/")
 			header.Name = header.Name[slash+1:]
 		}
+		// The name was checked before the components were stripped: 'a/../x' is
+		// inside the destination, but '../x' isn't once 'a/' is stripped.
+		if err := t.CheckPath(destination, header.Name); err != nil {
+			return fmt.Errorf("checking path traversal attempt: %w", err)
+		}
 	}
 
 	root := destination
 	destination = filepath.Join(destination, header.Name)
+	if err := t.untarFile(f, destination, header, root); err != nil {
+		return err
+	}
+	if !t.AllowLinksOutsideDestination && (header.Typeflag == tar.TypeSymlink || header.Typeflag == tar.TypeLink) {
+		*links = append(*links, destination)
+	}
+	// Only after the entry was checked and extracted, so its mode is never restored through a link.
 	addDirAndModeToKeeper(dirModeKeeper, destination, f)
-
-	return t.untarFile(f, destination, header, root)
+	return nil
 }
 
 func (t *Tar) untarFile(f File, destination string, hdr *tar.Header, root string) error {
+	// For a directory, check the directory itself too: its mode is restored at the end with os.Chmod, which follows links.
+	checkPath := filepath.Dir(destination)
+	if hdr.Typeflag == tar.TypeDir {
+		checkPath = destination
+	}
+	if err := checkNoLinkInPathEscapes(root, checkPath); err != nil {
+		return err
+	}
+
 	// do not overwrite existing files, if configured
-	if !f.IsDir() && !t.OverwriteExisting && fileExists(destination) {
+	if !f.IsDir() && !t.OverwriteExisting && entryExists(destination) {
 		return fmt.Errorf("file already exists: %s", destination)
 	}
 
@@ -269,10 +299,10 @@ func (t *Tar) untarFile(f File, destination string, hdr *tar.Header, root string
 	case tar.TypeReg, tar.TypeRegA, tar.TypeChar, tar.TypeBlock, tar.TypeFifo, tar.TypeGNUSparse:
 		return writeNewFile(destination, f, f.Mode())
 	case tar.TypeSymlink:
-		return writeNewSymbolicLink(destination, hdr.Linkname, root)
+		return writeNewSymbolicLink(destination, hdr.Linkname, root, t.AllowLinksOutsideDestination)
 	case tar.TypeLink:
 		target := filepath.Join(strings.TrimSuffix(destination, replaceForwardSlashes(hdr.Name)), hdr.Linkname)
-		return writeNewHardLink(destination, target, root)
+		return writeNewHardLink(destination, target, root, t.AllowLinksOutsideDestination)
 	case tar.TypeXGlobalHeader:
 		return nil // ignore the pax global header from git-generated tarballs
 	default:

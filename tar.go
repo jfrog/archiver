@@ -166,8 +166,9 @@ func (t *Tar) Unarchive(source, destination string) error {
 	}
 	defer t.Close()
 	dirModeKeeper := make(map[string]os.FileMode)
+	var links []string
 	for {
-		err := t.untarNext(destination, dirModeKeeper)
+		err := t.untarNext(destination, dirModeKeeper, &links)
 		if err == io.EOF {
 			break
 		}
@@ -180,6 +181,9 @@ func (t *Tar) Unarchive(source, destination string) error {
 		}
 	}
 
+	if err := recheckLinks(destination, links); err != nil {
+		return err
+	}
 	return restoreDirMode(destination, dirModeKeeper)
 }
 
@@ -228,7 +232,7 @@ func (t *Tar) addTopLevelFolder(sourceArchive, destination string) (string, erro
 	return destination, nil
 }
 
-func (t *Tar) untarNext(destination string, dirModeKeeper map[string]os.FileMode) error {
+func (t *Tar) untarNext(destination string, dirModeKeeper map[string]os.FileMode, links *[]string) error {
 	f, err := t.Read()
 	if err != nil {
 		return err // don't wrap error; calling loop must break on io.EOF
@@ -254,12 +258,20 @@ func (t *Tar) untarNext(destination string, dirModeKeeper map[string]os.FileMode
 			slash := strings.Index(header.Name, "/")
 			header.Name = header.Name[slash+1:]
 		}
+		// The name was checked before the components were stripped: 'a/../x' is
+		// inside the destination, but '../x' isn't once 'a/' is stripped.
+		if err := t.CheckPath(destination, header.Name); err != nil {
+			return fmt.Errorf("checking path traversal attempt: %w", err)
+		}
 	}
 
 	root := destination
 	destination = filepath.Join(destination, header.Name)
 	if err := t.untarFile(f, destination, header, root); err != nil {
 		return err
+	}
+	if !t.AllowLinksOutsideDestination && (header.Typeflag == tar.TypeSymlink || header.Typeflag == tar.TypeLink) {
+		*links = append(*links, destination)
 	}
 	// Only after the entry was checked and extracted, so its mode is never restored through a link.
 	addDirAndModeToKeeper(dirModeKeeper, destination, f)
@@ -277,7 +289,7 @@ func (t *Tar) untarFile(f File, destination string, hdr *tar.Header, root string
 	}
 
 	// do not overwrite existing files, if configured
-	if !f.IsDir() && !t.OverwriteExisting && fileExists(destination) {
+	if !f.IsDir() && !t.OverwriteExisting && entryExists(destination) {
 		return fmt.Errorf("file already exists: %s", destination)
 	}
 

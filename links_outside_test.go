@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/jfrog/archiver/v3"
@@ -579,4 +580,164 @@ func TestTar_Unarchive_ParentOfMissingPathInLinkTarget(t *testing.T) {
 			requireFileContent(t, filepath.Join(destination, "after.txt"), "after")
 		})
 	}
+}
+
+// A link target is checked when the link is created, but a later entry can replace a directory or a link on its
+// way. The links that end up pointing outside the destination are removed at the end of the extraction.
+func TestTar_Unarchive_LinkRepointedByLaterEntryRemoved(t *testing.T) {
+	testCases := []struct {
+		name    string
+		entries []tarEntry
+	}{
+		{
+			name: "directory replaced by a link",
+			entries: []tarEntry{
+				{name: "d", typeflag: tar.TypeDir, mode: 0755},
+				{name: "e", typeflag: tar.TypeSymlink, linkname: "d/.."},
+				{name: "d", typeflag: tar.TypeSymlink, linkname: "."},
+			},
+		},
+		{
+			name: "link replaced by another link",
+			entries: []tarEntry{
+				{name: "sub", typeflag: tar.TypeDir, mode: 0755},
+				{name: "d", typeflag: tar.TypeSymlink, linkname: "sub"},
+				{name: "e", typeflag: tar.TypeSymlink, linkname: "d/.."},
+				{name: "d", typeflag: tar.TypeSymlink, linkname: "."},
+			},
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tmp, destination, _ := newLinksTestDirs(t)
+			archivePath := filepath.Join(tmp, "repoint.tar")
+			entries := append(testCase.entries, tarEntry{name: "kept", typeflag: tar.TypeSymlink, linkname: "d"})
+			writeTarFile(t, archivePath, entries)
+
+			tarArchiver := archiver.NewTar()
+			tarArchiver.OverwriteExisting = true
+			if err := tarArchiver.Unarchive(archivePath, destination); err != nil {
+				t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+			}
+			requireSymlink(t, filepath.Join(destination, "d"), ".")
+			requireNotExist(t, filepath.Join(destination, "e"))
+			// A link that still resolves inside the destination is kept.
+			requireSymlink(t, filepath.Join(destination, "kept"), "d")
+		})
+	}
+}
+
+// The entry name is checked again after StripComponents: 'a/../x.txt' is inside the destination, but '../x.txt'
+// isn't once 'a/' is stripped.
+func TestTar_Unarchive_StripComponentsKeepsEntryPathCheck(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "strip.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "a/../x.txt", typeflag: tar.TypeReg, body: []byte("evil")},
+		{name: "a/ok.txt", typeflag: tar.TypeReg, body: []byte("ok")},
+	})
+
+	tarArchiver := archiver.NewTar()
+	tarArchiver.StripComponents = 1
+	if err := tarArchiver.Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+	requireNotExist(t, filepath.Join(tmp, "x.txt"))
+	requireFileContent(t, filepath.Join(destination, "ok.txt"), "ok")
+}
+
+func TestZip_Unarchive_StripComponentsKeepsEntryPathCheck(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "strip.zip")
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("creating zip file '%s': %v", archivePath, err)
+	}
+	zw := zip.NewWriter(f)
+	for name, body := range map[string]string{"a/../x.txt": "evil", "a/ok.txt": "ok"} {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			t.Fatalf("writing zip header for '%s': %v", name, err)
+		}
+		if _, err = w.Write([]byte(body)); err != nil {
+			t.Fatalf("writing zip body for '%s': %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("closing zip writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("closing zip file: %v", err)
+	}
+
+	zipArchiver := archiver.NewZip()
+	zipArchiver.StripComponents = 1
+	if err := zipArchiver.Unarchive(archivePath, destination); err != nil {
+		t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+	}
+	requireNotExist(t, filepath.Join(tmp, "x.txt"))
+	requireFileContent(t, filepath.Join(destination, "ok.txt"), "ok")
+}
+
+// On Linux, a hard link to a symlink is a copy of that symlink, resolved from the hard link's directory. It is
+// checked as a symlink at the hard link's path, on every OS.
+func TestTar_Unarchive_HardLinkToSymlink(t *testing.T) {
+	testCases := []struct {
+		name    string
+		entries []tarEntry
+		created bool
+	}{
+		{
+			name: "copy points outside",
+			entries: []tarEntry{
+				{name: "f", typeflag: tar.TypeReg, body: []byte("f")},
+				{name: "d", typeflag: tar.TypeDir, mode: 0755},
+				{name: "d/s", typeflag: tar.TypeSymlink, linkname: "../f"},
+				{name: "h", typeflag: tar.TypeLink, linkname: "d/s"},
+			},
+		},
+		{
+			name: "copy points inside",
+			entries: []tarEntry{
+				{name: "f", typeflag: tar.TypeReg, body: []byte("f")},
+				{name: "s", typeflag: tar.TypeSymlink, linkname: "f"},
+				{name: "h", typeflag: tar.TypeLink, linkname: "s"},
+			},
+			created: true,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tmp, destination, _ := newLinksTestDirs(t)
+			archivePath := filepath.Join(tmp, "hardlink.tar")
+			writeTarFile(t, archivePath, testCase.entries)
+
+			if err := archiver.NewTar().Unarchive(archivePath, destination); err != nil {
+				t.Fatalf("unarchiving '%s' to '%s': %v", archivePath, destination, err)
+			}
+			if testCase.created {
+				requireFileContent(t, filepath.Join(destination, "h"), "f")
+			} else {
+				requireNotExist(t, filepath.Join(destination, "h"))
+			}
+		})
+	}
+}
+
+// With OverwriteExisting false, an existing dangling symlink is an existing entry: it isn't replaced, and nothing
+// is written at its target.
+func TestTar_Unarchive_DanglingSymlinkNotOverwritten(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "dangling.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "l", typeflag: tar.TypeSymlink, linkname: "missing"},
+		{name: "l", typeflag: tar.TypeReg, body: []byte("evil")},
+	})
+
+	err := archiver.NewTar().Unarchive(archivePath, destination)
+	if err == nil || !strings.Contains(err.Error(), "file already exists") {
+		t.Fatalf("expected a 'file already exists' error, got: %v", err)
+	}
+	requireSymlink(t, filepath.Join(destination, "l"), "missing")
+	requireNotExist(t, filepath.Join(destination, "missing"))
 }

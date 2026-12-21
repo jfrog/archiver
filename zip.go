@@ -3,6 +3,7 @@ package archiver
 import (
 	"bytes"
 	"compress/flate"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -77,6 +78,12 @@ type Zip struct {
 	// or writing a single file will be logged and
 	// the operation will continue on remaining files.
 	ContinueOnError bool
+
+	// If true, symbolic links whose targets resolve outside the
+	// extraction destination are created as is, instead of being rejected.
+	// Use it only for trusted archives. The paths of the archive entries
+	// themselves are still checked.
+	AllowLinksOutsideDestination bool
 
 	// Compression algorithm
 	FileMethod ZipCompressionMethod
@@ -223,8 +230,9 @@ func (z *Zip) Unarchive(source, destination string) error {
 	}
 
 	dirModeKeeper := make(map[string]os.FileMode)
+	var links []string
 	for {
-		err := z.extractNext(destination, dirModeKeeper)
+		err := z.extractNext(destination, dirModeKeeper, &links)
 		if err == io.EOF {
 			break
 		}
@@ -233,14 +241,19 @@ func (z *Zip) Unarchive(source, destination string) error {
 				log.Printf("[ERROR] Reading file in zip archive: %v", err)
 				continue
 			}
-			return fmt.Errorf("reading file in zip archive: %v", err)
+			// Re-check the links created so far too: a link that a later entry made point outside
+			// the destination must not stay when extraction stops early.
+			return errors.Join(fmt.Errorf("reading file in zip archive: %v", err), recheckLinks(destination, links))
 		}
 	}
 
-	return restoreDirMode(dirModeKeeper)
+	if err := recheckLinks(destination, links); err != nil {
+		return err
+	}
+	return restoreDirMode(destination, dirModeKeeper)
 }
 
-func (z *Zip) extractNext(to string, dirModeKeeper map[string]os.FileMode) error {
+func (z *Zip) extractNext(to string, dirModeKeeper map[string]os.FileMode, links *[]string) error {
 	f, err := z.Read()
 	if err != nil {
 		return err // don't wrap error; calling loop must break on io.EOF
@@ -266,22 +279,41 @@ func (z *Zip) extractNext(to string, dirModeKeeper map[string]os.FileMode) error
 			slash := strings.Index(header.Name, "/")
 			header.Name = header.Name[slash+1:]
 		}
+		// The name was checked before the components were stripped: 'a/../x' is
+		// inside the destination, but '../x' isn't once 'a/' is stripped.
+		if err := z.CheckPath(to, header.Name); err != nil {
+			return fmt.Errorf("checking path traversal attempt: %w", err)
+		}
 	}
 
 	root := to
 	to = filepath.Join(to, header.Name)
 	// if a directory, no content; simply make the directory and return
 	if f.IsDir() {
+		// Check the directory itself too: its mode is restored at the end with os.Chmod, which follows links.
+		if err := checkNoLinkInPathEscapes(root, to); err != nil {
+			return err
+		}
 		addDirAndModeToKeeper(dirModeKeeper, to, f)
 		return mkdir(to, 0755)
 	}
 
-	return z.extractFile(f, to, &header, root)
+	if err := z.extractFile(f, to, &header, root); err != nil {
+		return err
+	}
+	if !z.AllowLinksOutsideDestination && isSymlink(header.FileInfo()) {
+		*links = append(*links, to)
+	}
+	return nil
 }
 
 func (z *Zip) extractFile(f File, to string, header *zip.FileHeader, root string) error {
+	if err := checkNoLinkInPathEscapes(root, filepath.Dir(to)); err != nil {
+		return err
+	}
+
 	// do not overwrite existing files, if configured
-	if !z.OverwriteExisting && fileExists(to) {
+	if !z.OverwriteExisting && entryExists(to) {
 		return fmt.Errorf("file already exists: %s", to)
 	}
 
@@ -293,7 +325,7 @@ func (z *Zip) extractFile(f File, to string, header *zip.FileHeader, root string
 		if err != nil {
 			return fmt.Errorf("%s: reading symlink target: %v", header.Name, err)
 		}
-		return writeNewSymbolicLink(to, strings.TrimSpace(buf.String()), root)
+		return writeNewSymbolicLink(to, strings.TrimSpace(buf.String()), root, z.AllowLinksOutsideDestination)
 	}
 
 	return writeNewFile(to, f, f.Mode())

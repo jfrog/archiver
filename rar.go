@@ -118,7 +118,7 @@ func (r *Rar) Unarchive(source, destination string) error {
 		}
 	}
 
-	return restoreDirMode(dirModeKeeper)
+	return restoreDirMode(destination, dirModeKeeper)
 }
 
 // addTopLevelFolder scans the files contained inside
@@ -182,6 +182,11 @@ func (r *Rar) unrarNext(to string, dirModeKeeper map[string]os.FileMode) error {
 			slash := strings.Index(header.Name, "/")
 			header.Name = header.Name[slash+1:]
 		}
+		// The name was checked before the components were stripped: 'a/../x' is
+		// inside the destination, but '../x' isn't once 'a/' is stripped.
+		if err := r.CheckPath(to, header.Name); err != nil {
+			return fmt.Errorf("checking path traversal attempt: %w", err)
+		}
 	}
 
 	to = filepath.Join(to, header.Name)
@@ -192,7 +197,7 @@ func (r *Rar) unrarNext(to string, dirModeKeeper map[string]os.FileMode) error {
 
 func (r *Rar) unrarFile(f File, to string) error {
 	// do not overwrite existing files, if configured
-	if !f.IsDir() && !r.OverwriteExisting && fileExists(to) {
+	if !f.IsDir() && !r.OverwriteExisting && entryExists(to) {
 		return fmt.Errorf("file already exists: %s", to)
 	}
 

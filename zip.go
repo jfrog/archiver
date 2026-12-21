@@ -3,6 +3,7 @@ package archiver
 import (
 	"bytes"
 	"compress/flate"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -240,7 +241,9 @@ func (z *Zip) Unarchive(source, destination string) error {
 				log.Printf("[ERROR] Reading file in zip archive: %v", err)
 				continue
 			}
-			return fmt.Errorf("reading file in zip archive: %v", err)
+			// Re-check the links created so far too: a link that a later entry made point outside
+			// the destination must not stay when extraction stops early.
+			return errors.Join(fmt.Errorf("reading file in zip archive: %v", err), recheckLinks(destination, links))
 		}
 	}
 

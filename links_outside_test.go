@@ -627,6 +627,74 @@ func TestTar_Unarchive_LinkRepointedByLaterEntryRemoved(t *testing.T) {
 	}
 }
 
+// The links are re-checked even when extraction stops early on an error: 'e' -> 'd/..' must not stay once 'd' -> '.'
+// replaced the directory.
+func TestTar_Unarchive_LinkRepointedByLaterEntryRemovedOnError(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "repoint-error.tar")
+	writeTarFile(t, archivePath, []tarEntry{
+		{name: "d", typeflag: tar.TypeDir, mode: 0755},
+		{name: "e", typeflag: tar.TypeSymlink, linkname: "d/.."},
+		{name: "d", typeflag: tar.TypeSymlink, linkname: "."},
+		{name: "bad", typeflag: 'Z'},
+	})
+
+	tarArchiver := archiver.NewTar()
+	tarArchiver.OverwriteExisting = true
+	err := tarArchiver.Unarchive(archivePath, destination)
+	if err == nil || !strings.Contains(err.Error(), "unknown type flag") {
+		t.Fatalf("expected an 'unknown type flag' error, got: %v", err)
+	}
+	requireSymlink(t, filepath.Join(destination, "d"), ".")
+	requireNotExist(t, filepath.Join(destination, "e"))
+}
+
+func TestZip_Unarchive_LinkRepointedByLaterEntryRemovedOnError(t *testing.T) {
+	tmp, destination, _ := newLinksTestDirs(t)
+	archivePath := filepath.Join(tmp, "repoint-error.zip")
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("creating zip file '%s': %v", archivePath, err)
+	}
+	zw := zip.NewWriter(f)
+	addEntry := func(header *zip.FileHeader, body string) {
+		// CreateRaw doesn't compress, so an entry can have a compression method that the reader doesn't support.
+		header.CompressedSize64 = uint64(len(body))
+		header.UncompressedSize64 = uint64(len(body))
+		w, err := zw.CreateRaw(header)
+		if err != nil {
+			t.Fatalf("writing zip header for '%s': %v", header.Name, err)
+		}
+		if _, err = w.Write([]byte(body)); err != nil {
+			t.Fatalf("writing zip body for '%s': %v", header.Name, err)
+		}
+	}
+	dirHeader := &zip.FileHeader{Name: "d/", Method: zip.Store}
+	dirHeader.SetMode(os.ModeDir | 0755)
+	addEntry(dirHeader, "")
+	for _, link := range []struct{ name, target string }{{"e", "d/.."}, {"d", "."}} {
+		header := &zip.FileHeader{Name: link.name, Method: zip.Store}
+		header.SetMode(os.ModeSymlink | 0777)
+		addEntry(header, link.target)
+	}
+	// An unknown compression method fails the extraction.
+	addEntry(&zip.FileHeader{Name: "bad", Method: 99}, "x")
+	if err = zw.Close(); err != nil {
+		t.Fatalf("closing zip writer: %v", err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatalf("closing zip file: %v", err)
+	}
+
+	zipArchiver := archiver.NewZip()
+	zipArchiver.OverwriteExisting = true
+	if err = zipArchiver.Unarchive(archivePath, destination); err == nil {
+		t.Fatal("expected an error for the entry with an unknown compression method")
+	}
+	requireSymlink(t, filepath.Join(destination, "d"), ".")
+	requireNotExist(t, filepath.Join(destination, "e"))
+}
+
 // The entry name is checked again after StripComponents: 'a/../x.txt' is inside the destination, but '../x.txt'
 // isn't once 'a/' is stripped.
 func TestTar_Unarchive_StripComponentsKeepsEntryPathCheck(t *testing.T) {

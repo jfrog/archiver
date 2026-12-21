@@ -3,6 +3,7 @@ package archiver
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -177,7 +178,9 @@ func (t *Tar) Unarchive(source, destination string) error {
 				log.Printf("[ERROR] Reading file in tar archive: %v", err)
 				continue
 			}
-			return fmt.Errorf("reading file in tar archive: %v", err)
+			// Re-check the links created so far too: a link that a later entry made point outside
+			// the destination must not stay when extraction stops early.
+			return errors.Join(fmt.Errorf("reading file in tar archive: %v", err), recheckLinks(destination, links))
 		}
 	}
 
